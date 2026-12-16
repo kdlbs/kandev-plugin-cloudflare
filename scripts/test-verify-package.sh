@@ -8,9 +8,10 @@ trap 'rm -rf "$test_dir"' EXIT
 
 create_fixture() {
 	fixture=$1
-	mkdir -p "$fixture/server" "$fixture/ui"
+	mkdir -p "$fixture/server"
 	cat > "$fixture/manifest.yaml" <<'EOF'
-api_version: 1
+id: kandev-plugin-cloudflare
+api_version: 2
 runtime:
   type: binary
   executables:
@@ -20,7 +21,6 @@ runtime:
     darwin-arm64: "server/plugin-darwin-arm64"
     windows-amd64: "server/plugin-windows-amd64.exe"
 EOF
-	printf 'export default {}\n' > "$fixture/ui/bundle.js"
 	for executable in \
 		plugin-linux-amd64 plugin-linux-arm64 \
 		plugin-darwin-amd64 plugin-darwin-arm64 \
@@ -102,12 +102,13 @@ sh "$verify_script" "$test_dir/reordered-runtime" full >/dev/null
 mkdir -p "$test_dir/serialized-host"
 cp -R "$host_fixture/." "$test_dir/serialized-host/"
 cat > "$test_dir/serialized-host/manifest.yaml" <<EOF
-api_version: 1
+id: kandev-plugin-cloudflare
+api_version: 2
 runtime:
     type: binary
     executables:
         $host_platform: $host_executable
-min_kandev_version: 0.99.0
+min_kandev_version: 0.109.0
 EOF
 write_checksums "$test_dir/serialized-host"
 sh "$verify_script" "$test_dir/serialized-host" host "$host_platform" >/dev/null
@@ -116,7 +117,7 @@ other_platform=darwin-arm64
 [ "$host_platform" != "$other_platform" ] || other_platform=linux-amd64
 expect_failure 'host-only metadata for another supported platform' "$test_dir/serialized-host" host "$other_platform"
 
-for required in manifest.yaml ui/bundle.js \
+for required in manifest.yaml \
 	server/plugin-linux-amd64 server/plugin-linux-arm64 \
 	server/plugin-darwin-amd64 server/plugin-darwin-arm64 \
 	server/plugin-windows-amd64.exe; do
@@ -131,16 +132,22 @@ copy_fixture missing-checksums
 rm "$test_dir/missing-checksums/checksums.txt"
 expect_failure 'missing checksums.txt' "$test_dir/missing-checksums"
 
-copy_fixture corrupt-ui
-printf '// changed after checksum generation\n' >> "$test_dir/corrupt-ui/ui/bundle.js"
-expect_failure 'corrupt UI contents' "$test_dir/corrupt-ui"
+copy_fixture corrupt-binary
+printf 'changed' >> "$test_dir/corrupt-binary/server/plugin-linux-amd64"
+expect_failure 'corrupt executable' "$test_dir/corrupt-binary"
+
+copy_fixture wrong-id
+sed 's/kandev-plugin-cloudflare/kandev-plugin-template/' "$test_dir/wrong-id/manifest.yaml" > "$test_dir/wrong-id/next"
+mv "$test_dir/wrong-id/next" "$test_dir/wrong-id/manifest.yaml"
+write_checksums "$test_dir/wrong-id"
+expect_failure 'template identity' "$test_dir/wrong-id"
 
 copy_fixture incomplete-checksums
-sed '/  ui\/bundle.js$/d' "$test_dir/incomplete-checksums/checksums.txt" > "$test_dir/incomplete-checksums/checksums.next"
+sed '/  manifest.yaml$/d' "$test_dir/incomplete-checksums/checksums.txt" > "$test_dir/incomplete-checksums/checksums.next"
 mv "$test_dir/incomplete-checksums/checksums.next" "$test_dir/incomplete-checksums/checksums.txt"
 expect_failure 'an omitted checksum entry' "$test_dir/incomplete-checksums"
 
-for forbidden in recipes/source-control/README.md package.json package-lock.json tsconfig.recipes.json scripts/verify-package.sh; do
+for forbidden in ui/bundle.js worker/src/index.ts recipes/source-control/README.md package.json package-lock.json tsconfig.recipes.json scripts/verify-package.sh; do
 	copy_fixture "forbidden-${forbidden##*/}"
 	fixture=$test_dir/forbidden-${forbidden##*/}
 	mkdir -p "$fixture/$(dirname "$forbidden")"
