@@ -1,390 +1,350 @@
-// Browser smoke for an installed template package on a disposable Kandev host.
-// Playwright comes from the sibling Kandev checkout; this template keeps its
-// default JavaScript toolchain free of a second browser-test dependency.
+// Run the released host and a non-allocating TLS Worker in a private Linux network.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { mkdir, readFile, readdir } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:https";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  mkdirSync,
+} from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { chromium, devices } from "playwright";
 
-const baseURL = process.env.KANDEV_URL ?? "http://127.0.0.1:18797";
-const taskPath = process.env.KANDEV_SMOKE_TASK_PATH;
-const expectedVersion = process.env.KANDEV_EXPECTED_VERSION ?? "v0.99.0";
-const expectedReleaseCommit = "f0e2e774cfe2df8a0d15e4c21dea7b48580e38fb";
-const releaseSource = process.env.KANDEV_RELEASE_SOURCE;
-const hostLogPath = process.env.KANDEV_SMOKE_HOST_LOG;
-const screenshotDir = process.env.KANDEV_SMOKE_SCREENSHOTS ?? "/tmp/kandev-plugin-smoke";
-const pluginID = "kandev-plugin-template";
-const actionSelector = "#template-chat-action";
-const actionName = process.env.KANDEV_SMOKE_ACTION_NAME ?? "Template — open page";
-
-if (!taskPath?.startsWith("/t/")) {
-  throw new Error("Set KANDEV_SMOKE_TASK_PATH to a task route with a composer.");
-}
-if (!releaseSource) {
-  throw new Error("Set KANDEV_RELEASE_SOURCE to the detached Kandev v0.99.0 source checkout.");
-}
-if (!hostLogPath) {
-  throw new Error("Set KANDEV_SMOKE_HOST_LOG to the task-owned runtime backend log.");
-}
-
-const releaseRoot = resolve(releaseSource);
-const releaseCommit = execFileSync("git", ["-C", releaseRoot, "rev-parse", "HEAD"], {
-  encoding: "utf8",
-}).trim();
-assert.equal(releaseCommit, expectedReleaseCommit, "release source is the exact v0.99.0 commit");
-execFileSync("git", ["-C", releaseRoot, "diff", "--quiet"]);
-execFileSync("git", ["-C", releaseRoot, "diff", "--cached", "--quiet"]);
-const releaseWebDist = resolve(releaseRoot, "apps/web/dist");
-
-const require = createRequire(import.meta.url);
-const kandevRoot = resolve(process.env.KANDEV_CHECKOUT ?? "../kandev");
-const hostWeb = resolve(kandevRoot, "apps/web");
-const testPackage = require.resolve("@playwright/test", { paths: [hostWeb] });
-const { chromium, devices } = require(require.resolve("playwright", { paths: [dirname(testPackage)] }));
-
-const healthResponse = await fetch(`${baseURL}/health`);
-assert.equal(healthResponse.status, 200, "host health endpoint responds");
-const health = await healthResponse.json();
-assert.equal(health.version, expectedVersion, "host is the expected stable release");
-await mkdir(screenshotDir, { recursive: true });
-
-const results = [];
-const errors = [];
-const browser = await chromium.launch({
-  headless: true,
-  executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
-  args: ["--no-sandbox"],
+const { values } = parseArgs({
+  options: {
+    version: { type: "string" },
+    package: { type: "string" },
+    isolated: { type: "boolean" },
+  },
 });
-const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-const page = await context.newPage();
-page.on("pageerror", (error) => errors.push(error.message));
-page.on("console", (message) => {
-  if (message.type() === "error") errors.push(message.text());
-});
-
-async function openTask(targetPage) {
-  await targetPage.goto(`${baseURL}${taskPath}`, { waitUntil: "domcontentloaded" });
-  await targetPage
-    .locator('[data-testid="chat-input-editor"][contenteditable="true"]')
-    .first()
-    .waitFor({ state: "visible", timeout: 30000 });
+assert.equal(values.version, "0.109.0");
+const archive = resolve(values.package);
+const cache = resolve(".build/host");
+const hostFile = "kandev-linux-x64.tar.gz";
+const shell = (cmd, args, opts = {}) =>
+  execFileSync(cmd, args, { stdio: "inherit", ...opts });
+if (!values.isolated) {
+  mkdirSync(cache, { recursive: true });
+  if (!existsSync(resolve(cache, hostFile)))
+    shell("gh", [
+      "release",
+      "download",
+      "v" + values.version,
+      "-R",
+      "kdlbs/kandev",
+      "-p",
+      hostFile,
+      "-p",
+      hostFile + ".sha256",
+      "--dir",
+      cache,
+      "--clobber",
+    ]);
+  shell("sha256sum", ["-c", hostFile + ".sha256"], { cwd: cache });
+  shell("tar", [
+    "--no-same-owner",
+    "-xzf",
+    resolve(cache, hostFile),
+    "-C",
+    cache,
+    "kandev/bin/agentctl",
+  ]);
+  if (!existsSync(chromium.executablePath()))
+    shell("npx", ["--no-install", "playwright", "install", "chromium"]);
+  shell("unshare", [
+    "-Urn",
+    process.execPath,
+    ...process.argv.slice(1),
+    "--isolated",
+  ]);
+  process.exit(0);
 }
 
-async function assertActionCount(targetPage, count) {
-  await targetPage.waitForFunction(
-    ({ selector, expected }) => document.querySelectorAll(selector).length === expected,
-    { selector: actionSelector, expected: count },
-    { timeout: 15000 },
-  );
-  assert.equal(await targetPage.locator(actionSelector).count(), count);
-}
-
-async function listFiles(root, prefix = "") {
-  const entries = await readdir(resolve(root, prefix), { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) files.push(...(await listFiles(root, relative)));
-    else if (entry.isFile()) files.push(relative);
-  }
-  return files.sort();
-}
-
-function assetReferences(html) {
-  return [...html.matchAll(/(?:src|href)=["']([^"']+)["']/g)]
-    .map((match) => match[1])
-    .filter((reference) => reference.includes("/assets/"))
-    .sort();
-}
-
-async function verifyServedReleaseAssets() {
-  const sourceIndex = await readFile(resolve(releaseWebDist, "index.html"), "utf8");
-  const hostLog = await readFile(hostLogPath, "utf8");
-  assert.match(hostLog, /Web SPA static serving enabled.*"dist_dir": "embedded"/);
-  const response = await fetch(`${baseURL}/`);
-  assert.equal(response.status, 200, "host serves the SPA shell");
-  const servedIndex = await response.text();
-  const expectedReferences = assetReferences(sourceIndex);
-  const servedReferences = assetReferences(servedIndex);
-  assert.ok(expectedReferences.length > 0, "release shell references built JS/CSS assets");
-  assert.deepEqual(servedReferences, expectedReferences, "served shell uses the exact release JS/CSS references");
-
-  const files = (await listFiles(releaseWebDist)).filter((file) => file !== "index.html");
-  assert.ok(files.length > 0, "release web build contains static assets");
-  const fileDigests = new Array(files.length);
-  let totalBytes = 0;
-  let next = 0;
-  const worker = async () => {
-    while (next < files.length) {
-      const index = next++;
-      const relative = files[index];
-      const sourceBytes = await readFile(resolve(releaseWebDist, relative));
-      const urlPath = relative.split("/").map(encodeURIComponent).join("/");
-      const assetResponse = await fetch(`${baseURL}/${urlPath}`);
-      assert.equal(assetResponse.status, 200, `host serves release asset ${relative}`);
-      const servedBytes = Buffer.from(await assetResponse.arrayBuffer());
-      assert.deepEqual(servedBytes, sourceBytes, `served asset matches v0.99.0 build: ${relative}`);
-      fileDigests[index] = createHash("sha256").update(sourceBytes).digest("hex");
-      totalBytes += sourceBytes.length;
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(12, files.length) }, worker));
-  const tree = createHash("sha256");
-  files.forEach((relative, index) => {
-    tree.update(relative).update("\0").update(fileDigests[index]).update("\n");
+const root = mkdtempSync("/tmp/cf-smoke-");
+const base = "http://127.0.0.1:28843";
+const id = "kandev-plugin-cloudflare";
+const plugin = "/api/plugins/" + id;
+const address = "192.0.2.1";
+const origin = "https://" + address + ":8443";
+const token = randomBytes(32).toString("hex");
+let validChecks = 0,
+  invalidChecks = 0,
+  allocations = 0;
+let host, browser, worker;
+async function request(path, method = "GET", input) {
+  const form = input instanceof FormData;
+  const r = await fetch(base + path, {
+    method,
+    headers: form ? {} : { "Content-Type": "application/json" },
+    body: form ? input : JSON.stringify(input),
   });
-  const referenceDigest = createHash("sha256").update(JSON.stringify(expectedReferences)).digest("hex");
-  return {
-    sourceCommit: releaseCommit,
-    hostAssetSource: "embedded",
-    filesCompared: files.length,
-    bytesCompared: totalBytes,
-    treeSha256: tree.digest("hex"),
-    shellReferencesCompared: expectedReferences.length,
-    shellReferencesSha256: referenceDigest,
-  };
+  assert.ok(r.ok, method + " " + path + " " + r.status);
+  const text = await r.text();
+  assert.ok(!text.includes(token), "credential leaked into readback");
+  return text ? JSON.parse(text) : {};
 }
-
-async function openQuickChat(targetPage, mobile = false) {
-  await targetPage.goto(`${baseURL}/`, { waitUntil: "domcontentloaded" });
-  if (mobile) {
-    await targetPage.getByTestId("app-nav-trigger").tap();
-    await targetPage.getByTestId("mobile-quick-chat-button").tap();
-  } else {
-    await targetPage.getByTestId("sidebar-quick-chat-shortcut").click();
-  }
-  const dialog = targetPage.getByRole("dialog", { name: "Quick Chat" });
-  await dialog.waitFor({ state: "visible", timeout: 20000 });
-  await dialog.getByTestId("quick-chat-setup").waitFor({ state: "visible", timeout: 15000 });
-  await dialog
-    .locator('[data-testid="task-description-input"]')
-    .first()
-    .waitFor({ state: "visible", timeout: 15000 });
-  await dialog.getByTestId("quick-chat-send").waitFor({ state: "visible" });
-  await dialog.locator(actionSelector).waitFor({ state: "visible", timeout: 15000 });
-  if (mobile) {
-    // Quick Chat enters as an animated dialog. Wait for the host-owned touch
-    // target to reach its settled size before measuring its minimum geometry.
-    await targetPage.waitForFunction(
-      (selector) => {
-        const element = document.querySelector(selector);
-        const bounds = element?.getBoundingClientRect();
-        return Boolean(bounds && bounds.width >= 44 && bounds.height >= 44);
-      },
-      actionSelector,
-      { timeout: 5000 },
-    );
-  }
-  return dialog;
-}
-
-async function dismissFirstRunOnboarding(targetPage) {
-  await targetPage.goto(`${baseURL}/`, { waitUntil: "domcontentloaded" });
-  const readyState = await targetPage.waitForFunction(
-    () => {
-      const visible = (element) =>
-        element && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
-      const agentsHeading = [...document.querySelectorAll("h1, h2, h3")].find(
-        (heading) => heading.textContent?.trim() === "AI Agents" && visible(heading),
-      );
-      if (agentsHeading) return "onboarding";
-      // Desktop stores this after Skip completes; mobile inherits that storage
-      // state. A mounted navigation control alone can precede the dialog.
-      if (localStorage.getItem("kandev.onboarding.completed") !== "true") return false;
-      return [...document.querySelectorAll(
-        '[data-testid="sidebar-quick-chat-shortcut"], [data-testid="app-nav-trigger"]',
-      )].some(visible) ? "ready" : false;
+async function start() {
+  shell("ip", ["link", "set", "lo", "up"]);
+  shell("ip", ["address", "add", address + "/32", "dev", "lo"]);
+  shell("tar", [
+    "--no-same-owner",
+    "-xzf",
+    resolve(cache, hostFile),
+    "-C",
+    root,
+  ]);
+  const cert = root + "/tls.crt",
+    key = root + "/tls.key";
+  shell(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=" + address,
+      "-addext",
+      "subjectAltName=IP:" + address,
+      "-keyout",
+      key,
+      "-out",
+      cert,
+    ],
+    { stdio: "pipe" },
+  );
+  worker = createServer(
+    { key: readFileSync(key), cert: readFileSync(cert) },
+    (req, res) => {
+      req.resume();
+      if (req.url !== "/__kandev/v1/check" || req.method !== "POST") {
+        allocations++;
+        res.writeHead(403).end();
+        return;
+      }
+      if (req.headers.authorization !== "Bearer " + token) {
+        invalidChecks++;
+        res.writeHead(403).end();
+        return;
+      }
+      validChecks++;
+      res.end(JSON.stringify({ version: 1, deployment: "isolated" }));
     },
-    undefined,
-    { timeout: 15000 },
   );
-  if ((await readyState.jsonValue()) === "onboarding") {
-    const agentsStep = targetPage.getByRole("heading", { name: "AI Agents", exact: true });
-    await targetPage.getByRole("button", { name: "Skip", exact: true }).click();
-    await agentsStep.waitFor({ state: "detached", timeout: 10000 });
-    await targetPage.waitForFunction(
-      () => localStorage.getItem("kandev.onboarding.completed") === "true",
-      undefined,
-      { timeout: 10000 },
-    );
+  worker.listen(8443, address);
+  await once(worker, "listening");
+  host = spawn(
+    root + "/kandev/bin/kandev",
+    ["run", "--headless", "--port", "28843"],
+    {
+      cwd: root,
+      stdio: "ignore",
+      detached: true,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        TMPDIR: root,
+        XDG_CONFIG_HOME: root + "/config",
+        XDG_DATA_HOME: root + "/data",
+        XDG_CACHE_HOME: root + "/cache",
+        XDG_STATE_HOME: root + "/state",
+        LANG: "C.UTF-8",
+        SSL_CERT_FILE: cert,
+        KANDEV_SERVER_HOST: "127.0.0.1",
+        KANDEV_FEATURES_OFFICE: "false",
+      },
+    },
+  );
+  for (let i = 0; i < 180; i++) {
+    assert.equal(host.exitCode, null, "Kandev exited");
+    if (
+      await fetch(base + "/ready")
+        .then((r) => r.ok)
+        .catch(() => false)
+    )
+      break;
+    await delay(500);
   }
-  await readyState.dispose();
+  assert.equal((await request("/health")).version, "v" + values.version);
+  const body = new FormData();
+  body.append(
+    "package",
+    new Blob([readFileSync(archive)], { type: "application/gzip" }),
+    "plugin.tar.gz",
+  );
+  await request("/api/plugins/install", "POST", body);
 }
 
-async function assertUnscopedQuickChatAction(targetPage, dialog, presentation) {
-  const action = dialog.locator(actionSelector);
-  const accessibleAction = dialog.getByRole("button", { name: actionName, exact: true });
-  assert.equal(await accessibleAction.count(), 1, "opening composer action has accessible name");
-  assert.equal(await action.getAttribute("data-surface"), "composer");
-  assert.equal(await action.getAttribute("data-presentation"), presentation);
-  assert.equal(await dialog.getByText("Select agent", { exact: true }).count(), 1);
-  const sendButton = dialog.getByTestId("quick-chat-send");
-  assert.equal(await sendButton.isDisabled(), true, "opening composer send is disabled before a profile/prompt");
-  assert.equal(await action.isDisabled(), false, "navigation action stays enabled while send is disabled");
-  assert.notEqual(await action.getAttribute("aria-disabled"), "true");
-
-  // The template action appends task context to its tooltip when the host
-  // supplies a task id/title. An unscoped opening composer has no such suffix.
-  if (presentation === "desktop") {
-    await action.hover();
-    const tooltip = targetPage.getByRole("tooltip");
-    await tooltip.waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await tooltip.innerText(), actionName, "opening composer has no task context");
-    await targetPage.mouse.move(0, 0);
-  }
-  return { sendDisabled: true, actionDisabled: false, taskContext: null, presentation };
+async function provider() {
+  const all = await request("/api/v1/executors");
+  const items = all.executors.filter((e) => e.provider?.plugin_id === id);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].provider.key, "sandbox");
+  return items[0];
 }
-
+async function configure(secret) {
+  await request(plugin, "PATCH", {
+    config: { worker_url: origin, worker_token: origin + "#" + secret },
+  });
+  const read = await request(plugin + "/config");
+  assert.ok(JSON.stringify(read).includes(origin));
+  assert.ok(!JSON.stringify(read).includes(secret));
+}
+async function profiles(page, phone, executor) {
+  const name = phone ? "Phone sandbox" : "Desktop sandbox";
+  const click = (locator) => (phone ? locator.tap() : locator.click());
+  const byID = (id) => page.getByTestId(id);
+  await page.goto(base + "/settings/executors");
+  await click(
+    byID("executor-profiles-card-" + executor.id).getByRole("button", {
+      name: "Add",
+      exact: true,
+    }),
+  );
+  await page.locator("#plugin-executor-profile-name").fill(name);
+  const lifetime = page.locator("#executor-profile-lifetime_minutes");
+  await lifetime.fill("361");
+  const create = page.getByRole("button", {
+    name: "Create Profile",
+    exact: true,
+  });
+  await click(create);
+  await byID("plugin-executor-profile-create-form")
+    .getByRole("alert")
+    .first()
+    .waitFor();
+  await lifetime.fill("60");
+  const created = page.waitForResponse(
+    (r) => r.request().method() === "POST" && r.url().endsWith("/profiles"),
+  );
+  await click(create);
+  const r = await created;
+  assert.ok(r.ok(), "profile creation returned " + r.status());
+  const profile = await r.json();
+  const editor = byID("plugin-executor-profile-page");
+  await editor.waitFor();
+  assert.match(await editor.innerText(), /6 hours/i);
+  assert.ok((await lifetime.boundingBox()).height >= (phone ? 44 : 28));
+  if (phone) {
+    for (const width of [767, 768, 393]) {
+      await page.setViewportSize({ width, height: 851 });
+      const n = await page.locator("#executor-profile-name").boundingBox();
+      const retention = await byID("executor-profile-retention").boundingBox();
+      assert.ok(
+        width < 768
+          ? retention.y >= n.y + n.height - 1
+          : retention.x > n.x + 100,
+      );
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+    }
+  }
+  await lifetime.fill("45");
+  const saved = page.waitForResponse(
+    (r) =>
+      r.request().method() === "PATCH" &&
+      r.url().endsWith("/profiles/" + profile.id),
+  );
+  const save = byID("settings-floating-save").getByRole("button", {
+    name: "Save changes",
+  });
+  if (phone) await save.tap();
+  else await save.press("Enter");
+  assert.ok((await saved).ok());
+  await page.reload();
+  await editor.waitFor();
+  assert.equal(await lifetime.inputValue(), "45");
+  await page.screenshot({
+    path: resolve(".build", phone ? "phone.png" : "desktop.png"),
+  });
+  await page.goto(base + "/");
+  await click(byID(phone ? "mobile-fab" : "create-task-button").first());
+  const selector = byID("executor-profile-selector");
+  await click(selector);
+  await click(page.locator('[cmdk-item][data-value="' + profile.id + '"]'));
+  assert.ok((await selector.innerText()).includes(name));
+  console.log(name + " created, edited, reloaded and selected");
+  return profile;
+}
 try {
-  const servedWebAssets = await verifyServedReleaseAssets();
-  await dismissFirstRunOnboarding(page);
-  await openTask(page);
-  await page.locator(actionSelector).waitFor({ state: "visible", timeout: 30000 });
-  const action = page.locator(actionSelector);
-  const accessibleAction = page.getByRole("button", { name: actionName, exact: true });
-  assert.equal(await accessibleAction.count(), 1, "Action has its accessible label");
-  assert.equal(await action.getAttribute("aria-label"), actionName);
-  const desktopBounds = await action.boundingBox();
-  assert.ok(desktopBounds, "desktop Action has a visible bounding box");
-  assert.equal(desktopBounds.width, 28, "host owns the 28px desktop action width");
-  assert.equal(desktopBounds.height, 28, "host owns the 28px desktop action height");
-  assert.ok(desktopBounds.x + desktopBounds.width <= 1440);
-  await page.screenshot({ path: resolve(screenshotDir, "desktop-action.png"), fullPage: true });
-  results.push({ case: "desktop Chromium", accessibleName: actionName, bounds: desktopBounds });
-
-  await action.focus();
-  assert.equal(await action.evaluate((element) => document.activeElement === element), true);
-  await action.press("Enter");
-  await page.waitForURL("**/template", { timeout: 15000 });
-  await page.getByText("buffer 0 of 5", { exact: true }).waitFor({ state: "visible" });
-  results.push({ case: "keyboard focus and Enter navigation", passed: true });
-
-  await page.goto(`${baseURL}/settings/plugins`, { waitUntil: "domcontentloaded" });
-  const row = page.getByTestId(`plugin-row-${pluginID}`);
-  await row.waitFor({ state: "visible", timeout: 20000 });
-  await row.getByRole("button", { name: "Disable", exact: true }).click();
-  await row.getByRole("button", { name: "Enable", exact: true }).waitFor({ state: "visible" });
-  await page.goto(`${baseURL}${taskPath}`, { waitUntil: "domcontentloaded" });
-  await assertActionCount(page, 0);
-  results.push({ case: "disable removes the composer registration", actionCount: 0 });
-
-  await page.goto(`${baseURL}/settings/plugins`, { waitUntil: "domcontentloaded" });
-  const disabledRow = page.getByTestId(`plugin-row-${pluginID}`);
-  await disabledRow.getByRole("button", { name: "Enable", exact: true }).click();
-  await disabledRow.getByRole("button", { name: "Disable", exact: true }).waitFor({ state: "visible" });
-  await openTask(page);
-  await assertActionCount(page, 1);
-  assert.equal(await page.getByRole("button", { name: actionName, exact: true }).count(), 1);
-  results.push({ case: "re-enable restores one registration", actionCount: 1 });
-
-  const quickChat = await openQuickChat(page);
-  const quickChatDesktop = await assertUnscopedQuickChatAction(page, quickChat, "desktop");
-  const quickChatDesktopBounds = await quickChat.locator(actionSelector).boundingBox();
-  assert.ok(quickChatDesktopBounds, "desktop Quick Chat Action has a visible bounding box");
-  assert.equal(quickChatDesktopBounds.width, 28, "Quick Chat keeps host 28px desktop width");
-  assert.equal(quickChatDesktopBounds.height, 28, "Quick Chat keeps host 28px desktop height");
-  await page.screenshot({ path: resolve(screenshotDir, "quick-chat-opening-desktop.png"), fullPage: true });
-  await quickChat.locator(actionSelector).focus();
+  await start();
+  assert.equal((await request(plugin)).status, "active");
   assert.equal(
-    await quickChat.locator(actionSelector).evaluate((element) => document.activeElement === element),
-    true,
+    (await fetch(base + plugin + "/webhooks/ping", { method: "POST" })).status,
+    404,
   );
-  await quickChat.locator(actionSelector).press("Enter");
-  await page.waitForURL("**/template", { timeout: 15000 });
-  await page.getByText("buffer 0 of 5", { exact: true }).waitFor({ state: "visible" });
-  results.push({
-    case: "desktop Quick Chat opening composer, no task/session scope, disabled send, keyboard navigation",
-    bounds: quickChatDesktopBounds,
-    ...quickChatDesktop,
-  });
-
-  const mobileContext = await browser.newContext({
-    ...devices["Pixel 5"],
-    storageState: await context.storageState(),
-  });
-  const mobile = await mobileContext.newPage();
-  mobile.on("pageerror", (error) => errors.push(error.message));
-  mobile.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
-
-  await dismissFirstRunOnboarding(mobile);
-  await openTask(mobile);
-  const mobileTaskAction = mobile.locator(actionSelector);
-  assert.equal(await mobileTaskAction.getAttribute("data-surface"), "composer");
-  assert.equal(await mobileTaskAction.getAttribute("data-presentation"), "mobile");
-  assert.equal(await mobile.getByRole("button", { name: actionName, exact: true }).count(), 1);
-  const mobileTaskBounds = await mobileTaskAction.boundingBox();
-  assert.ok(mobileTaskBounds, "phone task Action has a visible bounding box");
-  assert.ok(mobileTaskBounds.width >= 44, "phone task target is at least 44px wide");
-  assert.ok(mobileTaskBounds.height >= 44, "phone task target is at least 44px high");
-  const phone = await mobile.evaluate(() => ({
-    width: window.innerWidth,
-    documentWidth: document.documentElement.scrollWidth,
-    coarsePointer: matchMedia("(pointer: coarse)").matches,
-    touchPoints: navigator.maxTouchPoints,
-  }));
-  assert.equal(phone.width, devices["Pixel 5"].viewport.width);
-  assert.equal(phone.coarsePointer, true, "phone uses coarse-pointer emulation");
-  assert.ok(phone.touchPoints > 0, "phone touch input is enabled");
-  assert.ok(phone.documentWidth <= phone.width, "task composer has no horizontal overflow");
-  assert.ok(mobileTaskBounds.x >= 0 && mobileTaskBounds.x + mobileTaskBounds.width <= phone.width + 1);
-  await mobile.screenshot({ path: resolve(screenshotDir, "pixel-5-action.png"), fullPage: true });
-  await mobileTaskAction.tap();
-  await mobile.waitForURL("**/template", { timeout: 15000 });
-  await mobile.getByText("buffer 0 of 5", { exact: true }).waitFor({ state: "visible" });
-  assert.equal(
-    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    true,
-    "plugin route has no horizontal overflow on phone",
+  const executor = await provider();
+  await configure("x".repeat(64));
+  const rejected = await fetch(
+    base + "/api/v1/executors/" + executor.id + "/profiles",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Denied",
+        config: { lifetime_minutes: "60" },
+      }),
+    },
   );
-  results.push({ case: "Pixel 5 task composer touch, target size, fit, and navigation", bounds: mobileTaskBounds, ...phone });
-
-  const mobileQuickChat = await openQuickChat(mobile, true);
-  const quickChatMobile = await assertUnscopedQuickChatAction(mobile, mobileQuickChat, "mobile");
-  const mobileAction = mobileQuickChat.locator(actionSelector);
-  assert.equal(await mobileAction.getAttribute("data-surface"), "composer");
-  assert.equal(await mobileAction.getAttribute("data-presentation"), "mobile");
-  assert.equal(await mobile.getByRole("button", { name: actionName, exact: true }).count(), 1);
-  const mobileBounds = await mobileAction.boundingBox();
-  assert.ok(mobileBounds, "phone Quick Chat Action has a visible bounding box");
-  assert.ok(mobileBounds.width >= 44, "phone target is at least 44px wide");
-  assert.ok(mobileBounds.height >= 44, "phone target is at least 44px high");
-  const quickChatPhone = await mobile.evaluate(() => ({
-    width: window.innerWidth,
-    documentWidth: document.documentElement.scrollWidth,
-    coarsePointer: matchMedia("(pointer: coarse)").matches,
-    touchPoints: navigator.maxTouchPoints,
-  }));
-  assert.equal(quickChatPhone.width, devices["Pixel 5"].viewport.width);
-  assert.equal(quickChatPhone.coarsePointer, true, "phone uses coarse-pointer emulation");
-  assert.ok(quickChatPhone.touchPoints > 0, "phone touch input is enabled");
-  assert.ok(quickChatPhone.documentWidth <= quickChatPhone.width, "Quick Chat has no horizontal overflow");
-  assert.ok(mobileBounds.x >= 0 && mobileBounds.x + mobileBounds.width <= quickChatPhone.width + 1);
-  await mobile.screenshot({ path: resolve(screenshotDir, "quick-chat-opening-pixel-5.png"), fullPage: true });
-  await mobileAction.tap();
-  await mobile.waitForURL("**/template", { timeout: 15000 });
-  await mobile.getByText("buffer 0 of 5", { exact: true }).waitFor({ state: "visible" });
-  assert.equal(
-    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    true,
-    "plugin route has no horizontal overflow on phone",
-  );
-  results.push({
-    case: "Pixel 5 Quick Chat opening composer, no task/session scope, disabled send, touch navigation",
-    bounds: mobileBounds,
-    ...quickChatMobile,
-    ...quickChatPhone,
-  });
-  await mobileContext.close();
-
-  assert.deepEqual(errors, [], "browser reports no plugin or host page errors");
+  assert.ok(!rejected.ok);
+  assert.ok(invalidChecks > 0, "invalid token never reached TLS fixture");
+  await configure(token);
+  browser = await chromium.launch();
+  for (const phone of [false, true]) {
+    const page = await browser.newPage(
+      phone ? devices["Pixel 5"] : { viewport: { width: 1366, height: 900 } },
+    );
+    page.setDefaultTimeout(10000);
+    await page.addInitScript(() =>
+      localStorage.setItem("kandev.onboarding.completed", "true"),
+    );
+    try {
+      const profile = await profiles(page, phone, executor);
+      await request(plugin + "/disable", "POST");
+      const unavailable = await provider();
+      assert.equal(unavailable.provider.available, false);
+      assert.ok(unavailable.profiles.some((p) => p.id === profile.id));
+      await request(plugin + "/enable", "POST");
+      assert.equal((await provider()).provider.available, true);
+    } catch (error) {
+      console.error(
+        (await page.locator("body").innerText())
+          .replaceAll(token, "[masked]")
+          .slice(-800),
+      );
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+  assert.ok(validChecks > 0);
+  assert.equal(allocations, 0);
   console.log(
-    JSON.stringify({ hostVersion: health.version, servedWebAssets, results, pageErrors: errors }, null, 2),
+    "Worker validation, redaction, lifecycle and browser checks passed",
   );
 } finally {
-  await context.close();
-  await browser.close();
+  await browser?.close();
+  worker?.close();
+  if (host && host.exitCode === null) {
+    host.kill();
+    await Promise.race([
+      once(host, "exit"),
+      delay(8000, undefined, { ref: false }),
+    ]);
+    if (host.exitCode === null && host.signalCode === null)
+      process.kill(-host.pid, "SIGKILL");
+  }
+  rmSync(root, { recursive: true, force: true });
 }

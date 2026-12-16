@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kandev-sandbox",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "containers": [
+    {
+      "class_name": "Sandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "runtime": { "dockerfile": "./Dockerfile" } },
+    },
+  ],
+  "durable_objects": {
+    "bindings": [{ "class_name": "Sandbox", "name": "SANDBOX" }],
+  },
+  "exports": { "Sandbox": { "type": "durable-object", "storage": "sqlite" } },
+}

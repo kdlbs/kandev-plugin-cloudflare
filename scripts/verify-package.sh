@@ -15,9 +15,10 @@ mode=$2
 host_platform=${3-}
 [ -d "$package_dir" ] || fail "package directory not found: $package_dir"
 
-for required in manifest.yaml ui/bundle.js checksums.txt; do
+for required in manifest.yaml checksums.txt; do
 	[ -f "$package_dir/$required" ] || fail "missing required file: $required"
 done
+grep -Eq '^id: "?kandev-plugin-cloudflare"?$' "$package_dir/manifest.yaml" || fail "unexpected plugin id"
 
 # Read the controlled runtime mapping from either source YAML or plugin-pack's
 # serialized YAML (different indentation and optional scalar quotes).
@@ -75,7 +76,7 @@ forbidden_path=$(find "$package_dir" \
 	-print -quit)
 [ -z "$forbidden_path" ] || fail "forbidden recipe or development path: ${forbidden_path#"$package_dir"/}"
 
-expected_files=$(printf '%s\n' manifest.yaml ui/bundle.js checksums.txt $executable_paths | LC_ALL=C sort)
+expected_files=$(printf '%s\n' manifest.yaml checksums.txt $executable_paths | LC_ALL=C sort)
 actual_files=$(cd "$package_dir" && find . -type f -print | sed 's#^\./##' | LC_ALL=C sort)
 [ "$actual_files" = "$expected_files" ] || {
 	printf 'unexpected package file inventory\nexpected:\n%s\nfound:\n%s\n' "$expected_files" "$actual_files" >&2
@@ -88,7 +89,7 @@ checksum_entries=$(awk '
 	END { if (NR == 0 || invalid) exit 1 }
 ' "$package_dir/checksums.txt") || fail 'checksums.txt has invalid lines'
 checksum_files=$(printf '%s\n' "$checksum_entries" | LC_ALL=C sort)
-expected_checksum_files=$(printf '%s\n' manifest.yaml ui/bundle.js $executable_paths | LC_ALL=C sort)
+expected_checksum_files=$(printf '%s\n' manifest.yaml $executable_paths | LC_ALL=C sort)
 [ "$checksum_files" = "$expected_checksum_files" ] || fail 'checksums.txt does not list every package file exactly once'
 
 if command -v sha256sum >/dev/null 2>&1; then

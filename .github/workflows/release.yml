@@ -93,7 +93,7 @@ jobs:
           cache: npm
           cache-dependency-path: plugin/package-lock.json
 
-      - name: Install locked UI test dependencies
+      - name: Install verification dependencies
         if: ${{ !inputs.dry_run }}
         working-directory: plugin
         run: npm ci --ignore-scripts
@@ -267,7 +267,7 @@ jobs:
           cache: npm
           cache-dependency-path: plugin/package-lock.json
 
-      - name: Install locked UI test dependencies
+      - name: Install verification dependencies
         working-directory: plugin
         run: npm ci --ignore-scripts
 

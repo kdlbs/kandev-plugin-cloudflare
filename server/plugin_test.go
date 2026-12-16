@@ -1,167 +1,150 @@
-// Package main tests. Exercises templatePlugin's Plugin methods (OnEvent and
-// HandleWebhook) via direct calls against a fakeHost — no
-// go-plugin subprocess needed. This is the fast, hermetic way to test a
-// kandev plugin's backend half; copy the fakeHost pattern for your own tests.
 package main
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"sync"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
-	"github.com/kdlbs/kandev/pluginsdk"
+	sdk "github.com/kdlbs/kandev/pluginsdk"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeHost is an in-memory pluginsdk.Host test double that actually stores
-// state (unlike a call-recording spy), so tests can assert the
-// get-then-increment-then-set round trip. SetState round-trips values through
-// JSON, mirroring the real Host's protobuf Struct conversion: numbers always
-// come back as float64, never the original Go numeric type — a fake that just
-// stored the raw Go value would hide bugs like reading a JSON number as int.
-// UnimplementedHostData satisfies the Host data API accessors this plugin
-// doesn't use.
+const origin = "https://sandbox.example.com"
+const secret = "0123456789abcdef0123456789abcdef"
+
 type fakeHost struct {
-	pluginsdk.UnimplementedHostData
-	mu     sync.Mutex
-	state  map[string]map[string]any
-	config map[string]any
+	sdk.Host
+	config            map[string]any
+	accepted, corrupt bool
+	calls             []string
+	failure           string
 }
 
-func newFakeHost() *fakeHost {
-	return &fakeHost{state: make(map[string]map[string]any)}
+func (h *fakeHost) GetConfig(context.Context) (map[string]any, error) { return h.config, nil }
+func (h *fakeHost) ExecutorProvider() sdk.ExecutorProviderHostAPI     { return h }
+func (h *fakeHost) CheckpointExecutorResource(_ context.Context, r *sdk.CheckpointExecutorResourceRequest) (*sdk.CheckpointExecutorResourceResponse, error) {
+	h.calls = append(h.calls, "checkpoint:"+r.Phase)
+	return &sdk.CheckpointExecutorResourceResponse{Accepted: h.accepted}, nil
 }
 
-func stateKey(scope, scopeID, key string) string {
-	return scope + "/" + scopeID + "/" + key
-}
-
-func (h *fakeHost) GetState(_ context.Context, scope, scopeID, key string) (map[string]any, bool, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	v, ok := h.state[stateKey(scope, scopeID, key)]
-	return v, ok, nil
-}
-
-func (h *fakeHost) SetState(_ context.Context, scope, scopeID, key string, value map[string]any) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.state[stateKey(scope, scopeID, key)] = jsonRoundTrip(value)
-	return nil
-}
-
-// jsonRoundTrip marshals v to JSON and back into map[string]any, so numeric
-// values normalize to float64 exactly like structpb.Struct.AsMap() does on
-// the real wire.
-func jsonRoundTrip(v map[string]any) map[string]any {
-	data, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
+func (h *fakeHost) ReportExecutorProgress(_ context.Context, req *sdk.ReportExecutorProgressRequest) (*sdk.ReportExecutorProgressResponse, error) {
+	if req.Total == 0 || req.Completed > req.Total {
+		panic("invalid progress")
 	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		panic(err)
+	return &sdk.ReportExecutorProgressResponse{Accepted: true}, nil
+}
+
+func (h *fakeHost) ReadExecutorRuntimeArtifact(_ context.Context, r *sdk.ReadExecutorRuntimeArtifactRequest, consume func(*sdk.ExecutorRuntimeArtifactChunk) error) error {
+	data := []byte("abc")
+	if h.corrupt {
+		data[0] = 'x'
 	}
-	return out
+	return consume(&sdk.ExecutorRuntimeArtifactChunk{ArtifactId: r.ArtifactId, Data: data, TotalSizeBytes: 3, Final: true, Sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
 }
 
-func (h *fakeHost) DeleteState(context.Context, string, string, string) error { return nil }
-
-func (h *fakeHost) ListState(context.Context, string, string) ([]pluginsdk.StateEntry, error) {
-	return nil, nil
-}
-
-// GetConfig returns the operator-saved settings the real Host reads from
-// kandev's plugin config store.
-func (h *fakeHost) GetConfig(context.Context) (map[string]any, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.config == nil {
-		return map[string]any{}, nil
+func (h *fakeHost) RoundTrip(req *http.Request) (*http.Response, error) {
+	op := strings.TrimPrefix(req.URL.Path, "/__kandev/v1/")
+	h.calls = append(h.calls, op)
+	if req.Header.Get("Authorization") != "Bearer "+secret || req.URL.Host != "sandbox.example.com" {
+		return nil, fmt.Errorf("wrong auth")
 	}
-	return h.config, nil
+	var body map[string]any
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	reply := map[string]any{"phase": "ready", "expires": now.Add(time.Hour).UnixMilli(), "runtime": "exec", "handle": "abc"}
+	status := 200
+	switch op {
+	case "check":
+		reply = map[string]any{"version": 1, "deployment": "deployment"}
+	case "admit":
+		reply["phase"] = "upload"
+	case "chunk":
+		reply["phase"] = "upload"
+		reply["size"] = 3
+	case "lease":
+		reply = map[string]any{"token": fmt.Sprint("temporary-", body["port"]), "expires": now.Add(time.Minute).UnixMilli()}
+	case "destroy":
+		reply["phase"] = "absent"
+	case "attach":
+		if body["runtime"] != "exec" {
+			status = 409
+		}
+	}
+	if h.failure == op {
+		status = 503
+	}
+	if h.failure == "redirect" {
+		status = 307
+	}
+	if h.failure == "version" {
+		reply["version"] = 3
+	}
+	b, _ := json.Marshal(reply)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(b))), Header: http.Header{"Location": []string{"https://other.example.com"}}}, nil
 }
 
-func (h *fakeHost) RevealSecret(context.Context, string) (string, error) { return "", nil }
-
-func (h *fakeHost) GetSecret(context.Context, string) (string, bool, error) {
-	return "", false, nil
+func fixture() (*plugin, *fakeHost, *sdk.ProvisionExecutorEnvironmentRequest) {
+	h := &fakeHost{config: map[string]any{"worker_url": origin, "worker_token": origin + "#" + secret}, accepted: true}
+	p := &plugin{transport: h}
+	p.SetHost(h)
+	return p, h, &sdk.ProvisionExecutorEnvironmentRequest{
+		Context:       &sdk.ExecutorProviderRequestContext{PluginId: "kandev-plugin-cloudflare", ContractVersion: 1, InstallationId: "install", ProviderKey: "sandbox", OperationId: "exec", EnvironmentGeneration: 1, EnvironmentId: "environment", InputDigest: "input", ExecutionId: "exec"},
+		Profile:       &sdk.ExecutorProfileSnapshot{Config: map[string]string{"lifetime_minutes": "60"}},
+		BootstrapJson: `{"nonce":"nonce-marker","api_url":"https://k.example/api/v1","runtime_port":8765,"execution_id":"exec","artifact_id":"agentctl"}`}
 }
-func (h *fakeHost) SetSecret(context.Context, string, string) error { return nil }
-func (h *fakeHost) DeleteSecret(context.Context, string) error      { return nil }
 
-func (h *fakeHost) EmitEvent(context.Context, string, map[string]any) error { return nil }
-
-var _ pluginsdk.Host = (*fakeHost)(nil)
-
-func TestOnEvent_NoHost_ReturnsNilWithoutPanicking(t *testing.T) {
-	p := &templatePlugin{}
-	err := p.OnEvent(context.Background(), &pluginsdk.Event{EventID: "e1", EventType: "task.created"})
+func TestCloudflareProviderContract(t *testing.T) {
+	p, _, r := fixture()
+	require.Implements(t, (*sdk.ExecutorProviderPlugin)(nil), p)
+	b, err := os.ReadFile("../manifest.yaml")
 	require.NoError(t, err)
+	require.Contains(t, string(b), r.Context.PluginId)
+	require.NotContains(t, string(b), "template")
+	require.NotContains(t, string(b), "webhooks:")
+	require.NotContains(t, string(b), "ui:")
 }
 
-func TestOnEvent_IncrementsEventCountViaHostState(t *testing.T) {
-	p := &templatePlugin{}
-	host := newFakeHost()
-	p.SetHost(host)
-
-	require.NoError(t, p.OnEvent(context.Background(), &pluginsdk.Event{EventID: "e1", EventType: "task.created"}))
-	value, found, err := host.GetState(context.Background(), "instance", "", eventCountStateKey)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.InEpsilon(t, float64(1), value["count"], 0)
-
-	require.NoError(t, p.OnEvent(context.Background(), &pluginsdk.Event{EventID: "e2", EventType: "task.created"}))
-	value, found, err = host.GetState(context.Background(), "instance", "", eventCountStateKey)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.InEpsilon(t, float64(2), value["count"], 0)
-}
-
-// errHost fails every SetState call, to prove OnEvent surfaces a Host write
-// failure rather than silently swallowing it.
-type errHost struct {
-	fakeHost
-}
-
-func (h *errHost) SetState(context.Context, string, string, string, map[string]any) error {
-	return errors.New("boom")
-}
-
-func TestOnEvent_PropagatesHostSetStateError(t *testing.T) {
-	p := &templatePlugin{}
-	p.SetHost(&errHost{fakeHost: *newFakeHost()})
-
-	err := p.OnEvent(context.Background(), &pluginsdk.Event{EventID: "e1", EventType: "task.created"})
-	require.Error(t, err)
-}
-
-func TestHandleWebhook_DefaultGreetingWithoutHost(t *testing.T) {
-	p := &templatePlugin{}
-
-	resp, err := p.HandleWebhook(context.Background(), &pluginsdk.WebhookRequest{
-		WebhookKey: "ping",
-		Method:     "POST",
-		Body:       []byte(`{"ping":true}`),
-	})
-	require.NoError(t, err)
-	require.Equal(t, int32(200), resp.Status)
-	require.Equal(t, "Hello, webhook!", string(resp.Body))
-}
-
-func TestHandleWebhook_UsesOperatorConfig(t *testing.T) {
-	p := &templatePlugin{}
-	host := newFakeHost()
-	host.config = map[string]any{"greeting": "Howdy", "api_token": "secret"}
-	p.SetHost(host)
-
-	resp, err := p.HandleWebhook(context.Background(), &pluginsdk.WebhookRequest{
-		WebhookKey: "ping",
-		Method:     "POST",
-	})
-	require.NoError(t, err)
-	require.Equal(t, int32(200), resp.Status)
-	require.Equal(t, "Howdy, webhook!", string(resp.Body))
+func TestValidateExecutorProfile(t *testing.T) {
+	for _, value := range []string{"0", "1", "360", "361", "1.5", ""} {
+		p, h, r := fixture()
+		r.Profile.Config["lifetime_minutes"] = value
+		v, err := p.ValidateExecutorProfile(t.Context(), &sdk.ValidateExecutorProfileRequest{Context: r.Context, Profile: r.Profile})
+		require.NoError(t, err)
+		if value == "1" || value == "360" {
+			require.Nil(t, v.Error)
+			require.Equal(t, []string{"check"}, h.calls)
+			require.EqualValues(t, 21600, v.Capabilities.MaximumLifetimeSeconds)
+		} else {
+			require.NotEmpty(t, v.FieldErrors)
+			require.Empty(t, h.calls)
+		}
+	}
+	for _, reason := range []string{"redirect", "version", "missing", "changed", "local"} {
+		p, h, r := fixture()
+		h.failure = reason
+		switch reason {
+		case "missing":
+			delete(h.config, "worker_token")
+		case "changed":
+			h.config["worker_url"] = "https://other.example.com"
+		case "local":
+			h.config["worker_url"] = "https://127.0.0.1"
+			h.config["worker_token"] = "https://127.0.0.1#" + secret
+		}
+		v, err := p.ValidateExecutorProfile(t.Context(), &sdk.ValidateExecutorProfileRequest{Context: r.Context, Profile: r.Profile})
+		require.NoError(t, err)
+		require.NotNil(t, v.Error, reason)
+		require.LessOrEqual(t, len(h.calls), 1)
+		if reason == "changed" || reason == "local" || reason == "missing" {
+			require.Empty(t, h.calls)
+		}
+	}
 }
